@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (JDK ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '17', '21' ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Show environment
+        run: |
+          java -version
+          mvn -version
+
+      - name: Build, generate parser, run all tests
+        run: mvn -B -ntp --no-transfer-progress verify
+
+      - name: Publish surefire reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports-jdk${{ matrix.java }}
+          path: '**/target/surefire-reports/*'
+          if-no-files-found: ignore
+          retention-days: 7
+
+  package:
+    name: package runnable jar
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Package
+        run: mvn -B -ntp --no-transfer-progress -DskipTests package
+
+      - name: Smoke test the CLI
+        run: |
+          java -jar expr-cli/target/expr-cli-1.0.0.jar --parser antlr \
+            -e 'let vip = $.level >= 3 in {name: $.name, vip: vip}' \
+            -d '{"name":"ACME","level":4}'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jex-cli
+          path: expr-cli/target/expr-cli-1.0.0.jar
+          retention-days: 7
