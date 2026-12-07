@@ -69,7 +69,7 @@ jobs:
       - name: Smoke test the CLI
         run: |
           java -jar expr-cli/target/expr-cli-1.0.0.jar --parser antlr \
-            -e 'let vip = $.level >= 3 in {name: $.name, vip: vip}' \
+            -e 'let vip = $.level >= 3; {name: $.name, vip: vip}' \
             -d '{"name":"ACME","level":4}'
 
       - name: Upload artifact
