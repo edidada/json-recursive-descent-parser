@@ -16,3 +16,6 @@ out/
 Thumbs.db
 
 *.log
+bench-*.log
+jmh-results.json
+bench-results.json
