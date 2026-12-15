@@ -11,14 +11,22 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: the workflow only reads the repository and uploads artifacts.
+permissions:
+  contents: read
+
+env:
+  MAVEN_ARGS: -B -ntp --no-transfer-progress
+
 jobs:
   build:
     name: build (JDK ${{ matrix.java }})
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        java: [ '17', '21' ]
+        java: [ '17', '21', '25' ]
 
     steps:
       - name: Checkout
@@ -36,8 +44,14 @@ jobs:
           java -version
           mvn -version
 
+      # Coverage only on one JDK: it changes surefire's argLine and slows the run.
+      - name: Build, generate parser, run all tests (with coverage)
+        if: matrix.java == '21'
+        run: mvn $MAVEN_ARGS -Pcoverage verify
+
       - name: Build, generate parser, run all tests
-        run: mvn -B -ntp --no-transfer-progress verify
+        if: matrix.java != '21'
+        run: mvn $MAVEN_ARGS verify
 
       - name: Publish surefire reports
         if: always()
@@ -48,9 +62,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Publish coverage
+        if: matrix.java == '21'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: '**/target/site/jacoco/**'
+          if-no-files-found: ignore
+          retention-days: 7
+
   package:
     name: package runnable jar
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: build
     steps:
       - name: Checkout
@@ -64,13 +88,25 @@ jobs:
           cache: maven
 
       - name: Package
-        run: mvn -B -ntp --no-transfer-progress -DskipTests package
+        run: mvn $MAVEN_ARGS -DskipTests package
 
       - name: Smoke test the CLI
         run: |
           java -jar expr-cli/target/expr-cli-1.0.0.jar --parser antlr \
             -e 'let vip = $.level >= 3; {name: $.name, vip: vip}' \
             -d '{"name":"ACME","level":4}'
+
+      # The budget work is only worth anything if it is exercised end to end: 50k levels
+      # of nesting must come back as a normal E_LIMIT diagnostic, not a StackOverflowError.
+      - name: Smoke test the input budget
+        run: |
+          set +e
+          DEEP=$(python3 -c "print('(' * 50000 + '1' + ')' * 50000)")
+          OUTPUT=$(java -jar expr-cli/target/expr-cli-1.0.0.jar -e "$DEEP" 2>&1)
+          CODE=$?
+          echo "$OUTPUT"
+          test "$CODE" -eq 2
+          echo "$OUTPUT" | grep -q E_LIMIT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -82,6 +118,7 @@ jobs:
   benchmark:
     name: benchmark (JMH smoke)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: build
     steps:
       - name: Checkout
@@ -95,7 +132,7 @@ jobs:
           cache: maven
 
       - name: Build the benchmark harness
-        run: mvn -B -ntp --no-transfer-progress -DskipTests -pl expr-benchmark -am package
+        run: mvn $MAVEN_ARGS -DskipTests -pl expr-benchmark -am package
 
       - name: List the registered benchmarks
         run: java -jar expr-benchmark/target/benchmarks.jar -l

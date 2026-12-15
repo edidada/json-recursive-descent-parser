@@ -31,6 +31,12 @@
     <antlr.version>4.13.2</antlr.version>
     <junit.version>5.11.4</junit.version>
     <jmh.version>1.37</jmh.version>
+    <jacoco.version>0.8.16</jacoco.version>
+    <!--
+      Surefire reads ${argLine}. With -Pcoverage the jacoco agent overwrites this
+      property at runtime, so the JVM gets both the agent and the encoding flag.
+    -->
+    <argLine>-Dfile.encoding=UTF-8</argLine>
   </properties>
 
   <dependencyManagement>
@@ -80,9 +86,48 @@
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.5.2</version>
         <configuration>
-          <argLine>-Dfile.encoding=UTF-8</argLine>
+          <!--
+            Late binding: `@{argLine}` is resolved by surefire at execution time, which is
+            what lets the jacoco agent (added by -Pcoverage) reach the forked JVM. With
+            plain `${argLine}` the value is interpolated before jacoco runs.
+          -->
+          <argLine>@{argLine}</argLine>
         </configuration>
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <!--
+      Coverage is opt-in: CI turns it on for one JDK, local builds stay fast and do not
+      need the jacoco artifacts.
+    -->
+    <profile>
+      <id>coverage</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.jacoco</groupId>
+            <artifactId>jacoco-maven-plugin</artifactId>
+            <version>${jacoco.version}</version>
+            <executions>
+              <execution>
+                <id>prepare-agent</id>
+                <goals>
+                  <goal>prepare-agent</goal>
+                </goals>
+              </execution>
+              <execution>
+                <id>report</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>report</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
