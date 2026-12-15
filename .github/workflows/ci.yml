@@ -45,13 +45,22 @@ jobs:
           mvn -version
 
       # Coverage only on one JDK: it changes surefire's argLine and slows the run.
-      - name: Build, generate parser, run all tests (with coverage)
-        if: matrix.java == '21'
-        run: mvn $MAVEN_ARGS -Pcoverage verify
-
+      #
+      # Central answers 429 to shared runners often enough to be a nuisance: one run died
+      # resolving the jacoco plugin itself, which says nothing about this repository. Three
+      # attempts cover it, and a real test failure still fails the job on the last one.
       - name: Build, generate parser, run all tests
-        if: matrix.java != '21'
-        run: mvn $MAVEN_ARGS verify
+        env:
+          COVERAGE: ${{ matrix.java == '21' && '-Pcoverage' || '' }}
+        run: |
+          for attempt in 1 2 3; do
+            if mvn $MAVEN_ARGS $COVERAGE verify; then
+              exit 0
+            fi
+            echo "attempt $attempt failed"
+            sleep 5
+          done
+          exit 1
 
       - name: Publish surefire reports
         if: always()
