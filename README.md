@@ -285,6 +285,7 @@ expr-benchmark/
   src/main/java/.../EvaluateBenchmark.java  第 2 层
   src/main/java/.../PipelineBenchmark.java  第 3 层
   src/main/java/.../DocumentBenchmark.java  文档解析基线
+docs/recursive-descent.md                  手写递归下降实现说明
 docs/review-2026-12-15.md                 代码评审与逐项优化记录
 .github/workflows/ci.yml
 ```
