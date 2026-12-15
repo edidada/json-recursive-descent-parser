@@ -71,15 +71,54 @@ JSON 是语言子集：对象、数组、字符串、数字、布尔、`null` �
 其他规则：
 
 - 注释支持 `//`、`#`（行注释）和 `/* */`（块注释）。
+- `?:` 右结合，`??` 左结合。
+- `let x = e; body` 是**语句形式**：它吞掉其后的整个表达式，因此只能出现在顶层、条件分支、下标、函数实参、数组/对象元素这些位置；`1 + let x = 1; x` 是语法错误，两个前端行为一致。
 - 数字统一用 `BigDecimal`，避免 `0.1 + 0.2` 和金额运算的浮点误差。
 - 导航到 `null` 返回 `null`（`$.missing.deep` 不报错）；导航到错误类型报错，避免静默吞掉字段名拼写错误。
 - 内置函数：`len` `upper` `lower` `trim` `abs` `ceil` `floor` `round` `sum` `avg` `min` `max` `keys` `values` `contains` `startsWith` `endsWith` `split` `join` `replace` `type` `toNumber` `toString`。
+
+## 运行时边界（不可信输入）
+
+JEX 的典型输入是"别人给的"：请求参数里的表达式、租户上传的规则文本、外部系统推来的单据。所以解析和求值都带预算，预算对象是 `Limits`，默认分两档：
+
+| 预算 | `EXPRESSION`（规则） | `DOCUMENT`（数据） |
+| --- | --- | --- |
+| 源码长度 | 8 KiB | 4 MiB |
+| 括号嵌套深度 | 128 | 256 |
+| AST 深度 | 512 | 1 024 |
+| AST 节点数 | 20 000 | 1 000 000 |
+| 求值步数 | 500 000 | 5 000 000 |
+| 数字有效位 / 标度 | 512 / ±512 | 512 / ±512 |
+| 正则长度 | 512 | 512 |
+| 正则单次匹配读取字符数 | 200 000 | 1 000 000 |
+
+超限的输入得到的是带位置的 `ExprException`，不是 `StackOverflowError`，也不是 OOM：
+
+| 错误码 | 触发条件 |
+| --- | --- |
+| `E_LIMIT` | 源码过长、嵌套过深、AST 过大或过深、求值步数用尽、正则过长 |
+| `E_REGEX_BUDGET` | 单次正则匹配读取字符数超预算（灾难性回溯） |
+| `E_NUMBER_RANGE` | 数字有效位或标度超预算（`1e999999999`、`1e-300 * 1e-300`） |
+| `E_DEPTH` | 兜底的栈深度保护：`StackOverflowError` 被转换成正常错误 |
+
+三层防线，各自拦不同的东西：
+
+1. **解析前**（`SourceGuard`）：扫源码长度与括号嵌套，跳过字符串和注释。这是唯一能在栈溢出之前拦住 `"(" × 50000` 的位置——等解析器下去 4 万帧，`StackOverflowError` 已经逃出抽象了。
+2. **解析后**（`AstGuard`）：用数组栈迭代统计节点数与深度（`1 + 1 + ...` 这种零括号但 800 节点的链只有它能看见），并校验 `let` 只出现在语句位置。
+3. **求值期**（`Evaluator` / `Patterns`）：计步、约束正则读取量、约束数字量级。正则匹配把主题包进带预算的 `CharSequence`，回溯每读一个字符记一次账，指数级回溯几毫秒内就撞上预算，正常线性匹配连零头都用不到。
+
+并发模型很简单，但必须显式：`ExpressionParser` 实现无状态（手写解析器原来把 token 流和 span 表挂在字段上，共享实例会串值），`Parsed` 构造后不可变，`Evaluator` 每次调用新建。`Program` 把"编译一次、求值多次"固定成一个对象：
+
+```java
+Program rule = Program.compile(new AntlrExpressionParser(), "$.amount > 500");
+Object hit = rule.evaluate(document);   // 同一实例可被任意线程并发调用
+```
 
 ## 设计要点
 
 **AST 与前端解耦。** `Node` 是 sealed interface，节点是 record，`equals` 完全结构化。生成式解析器和手写解析器产出同一种树，求值器与 CLI 看不到任何 ANTLR 类型。ANTLR 的 API 只出现在 `AstBuilder` 和 `AntlrExpressionParser` 两个类里。
 
-**位置信息放旁表。** 源码位置存在 `Parsed` 的 `IdentityHashMap<Node, Span>` 中，不进入 record 字段。好处是：结构相同的节点仍可 `equals`（差分测试成立），而同一子表达式出现两次时又能分别定位到各自列号。
+**位置信息放旁表。** 源码位置存在 `Parsed` 的 `IdentityHashMap<Node, Span>` 中，不进入 record 字段。好处是：结构相同的节点仍可 `equals`（差分测试成立），而同一子表达式出现两次时又能分别定位到各自列号。span 记录的是**整个子表达式**的范围，两个前端给出同一个值；`Parsed` 构造时复制、对外只读，所以可以安全缓存和跨线程共享。
 
 **统一错误模型。** `ExprException` 区分 `PARSE` / `EVAL` 两个阶段，携带错误码、行列、原文，并能渲染成带 `^` 的编辑器风格诊断：
 
@@ -177,18 +216,42 @@ java -jar expr-benchmark/target/benchmarks.jar -l                 # 只列出用
 - 高并发下“每条请求都重新解析表达式文本”的形态（例如表达式来自请求参数、无法缓存），解析成本就是主要成本，3–4 倍会被放大。此时要么加一层 `Parsed` 缓存，要么在热路径上退回手写实现——这也正是本仓库把两个前端都保留在同一套 AST 与 SPI 下的原因，切换只改一行。
 - 若把整份单据也交给这套语法解析（`DocumentBenchmark` 的场景），100 KB 级别的载荷需要 8 ms，这个量级在批量导入时才是瓶颈，应该换成流式 JSON 解析器，而不是优化表达式解析。
 
+### 加固后的复测
+
+上表是初版数据。加入运行时预算后在同一台机器上重跑（`-f 2 -wi 3 -i 5 -w 300ms -r 300ms`，µs/op）：
+
+| 用例 | 求值（改前） | 求值（改后） | 链路 ANTLR（改前） | 链路 ANTLR（改后） | 链路 手写（改前） | 链路 手写（改后） |
+| --- | --- | --- | --- | --- | --- | --- |
+| arithmetic | 0.851 | 0.917 | 5.16 | 5.81 | 1.59 | 1.78 |
+| navigation | 0.104 | 0.122 | 8.43 | 9.14 | 2.32 | 2.80 |
+| functions | 0.242 | 0.236 | 11.69 | 13.15 | 3.41 | 4.30 |
+| conditional | 0.112 | 0.105 | 13.59 | 16.66 | 3.80 | 4.79 |
+
+怎么读：
+
+- **求值基本持平**。导航用例多出的约 18 ns 是每个节点一次的计步检查和绑定链查找换来的；`let` 不再复制整张 map、正则不再每次重编译，这两项在这四个用例里权重很小，收益要在大规则、热匹配上才显形。
+- **解析多了一遍 AST 校验**（节点数/深度/`let` 位置），深度越大的表达式越贵，最深的 conditional 约 +3 µs。这是实现 P0 预算的固定代价，而且只付一次——规则编译一次、对成千上万单据求值的场景里，摊薄后为 0。
+- 这里还有个反例值得记下来：一开始把 `let` 从语法层面排除（`expressionOrLet` 包一层），21 字符的算术表达式解析从 7 µs 涨到 42 µs——包一层就让 ANTLR 的 SLL 预测失效。最后改成在 AST 上校验，语法保持扁平。**语法结构对 ANTLR 的影响不亚于语义本身。**
+- 单机噪声约 ±1 µs，小数位不要当真，看量级。
+
 ## 测试策略
 
-`mvn verify` 共 235 个测试：
+`mvn verify` 共 372 个测试：
 
 | 模块 | 数量 | 内容 |
 | --- | --- | --- |
-| `expr-core` | 11 | 值模型、结构相等、JSON 输出、字面量转义 |
-| `expr-parser-antlr` | 17 | 优先级、结合性、AST 形状、错误位置 |
-| `expr-parser-recursive` | 13 | 同上，针对手写实现 |
-| `expr-cli` | 195 | 求值语义、CLI 行为，以及 82 条语料 × 2 的差分测试 |
+| `expr-core` | 20 | 值模型、结构相等、JSON 输出、字面量转义、span 表不可变、源码守卫 |
+| `expr-parser-antlr` | 19 | 优先级、结合性、AST 形状、错误位置、`let` 位置约束 |
+| `expr-parser-recursive` | 15 | 同上，针对手写实现 |
+| `expr-cli` | 318 | 求值语义、CLI 行为、88 条语料 × 3 的差分测试、生成式与变异模糊测试、安全边界 |
 
-差分测试（`ConformanceTest`）是这次替换的验收标准：对同一批语料，两个前端必须构建出相等的 AST；语料能求值时，两边结果必须结构相等；语料非法时，两边必须同时拒绝，求值错误的错误码必须一致。这样语法重构才有安全网。基准模块没有单元测试——它的产物是数字，不是断言。
+差分测试（`ConformanceTest`）是这次替换的验收标准：对同一批语料，两个前端必须构建出相等的 AST；语料能求值时，两边结果必须结构相等；语料非法时，两边必须同时拒绝，求值错误的错误码必须一致；两个前端对同一个节点报告的位置也必须相同（否则诊断的 caret 宽度会随 `-p` 变化）。这样语法重构才有安全网。
+
+语料是手工枚举的，覆盖"作者想得到的写法"。为了覆盖想不到的，`FuzzDifferentialTest` 用固定种子（失败可复现）生成 2000 条语法合法的表达式，再对 10 个种子串做 1500 次字符级变异（增/删/改），两侧必须对每条输入给出相同的接受/拒绝、相同的 AST、相同的值或错误码。写这个测试的当天它就抓到一个真实差异：ANTLR 允许 `let` 出现在任意操作数位置，而手写解析器只允许在语句位置——现在两侧统一。
+
+安全边界（`SafetyTest`）逐条对应上面的预算表：5 万层括号、5 万字符源、800 节点链、`(.*a){20}a` 的灾难性回溯、`1e999999999`、`1e-300 * 1e-300`、单实例并发解析 3200 次、共享 `Program` 并发求值。
+
+基准模块没有单元测试——它的产物是数字，不是断言。
 
 ## CI
 
@@ -203,7 +266,7 @@ java -jar expr-benchmark/target/benchmarks.jar -l                 # 只列出用
 ## 目录
 
 ```
-expr-core/              AST、求值器、函数库、错误模型
+expr-core/              AST、求值器、函数库、错误模型、预算（Limits/SourceGuard/AstGuard/Patterns/Numbers）、Program 门面
 expr-parser-antlr/
   src/main/antlr4/io/github/edidada/expr/antlr/Expr.g4
   src/main/java/.../AstBuilder.java
@@ -214,11 +277,14 @@ expr-parser-recursive/
 expr-cli/
   src/main/java/.../Main.java
   src/test/java/.../ConformanceTest.java
+  src/test/java/.../FuzzDifferentialTest.java
+  src/test/java/.../SafetyTest.java
 expr-benchmark/
   src/main/java/.../Workloads.java          共用语料：4 种表达式 + 3 档文档
   src/main/java/.../ParseBenchmark.java     第 1 层
   src/main/java/.../EvaluateBenchmark.java  第 2 层
   src/main/java/.../PipelineBenchmark.java  第 3 层
   src/main/java/.../DocumentBenchmark.java  文档解析基线
+docs/review-2026-12-15.md                 代码评审与逐项优化记录
 .github/workflows/ci.yml
 ```
