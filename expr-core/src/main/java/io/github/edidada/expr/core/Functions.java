@@ -9,13 +9,25 @@ import java.util.Map;
 /**
  * Built-in function library. Every function validates arity and argument types itself
  * and raises a structured {@link ExprException} tagged with the call site.
+ *
+ * <p>Functions that can grow a number ({@code sum}, {@code avg}, {@code abs}, rounding)
+ * go through {@link Numbers}, so the magnitude budget applies to results, not just to
+ * literals: {@code sum([1e300, 1e300, ...])} cannot outrun the scale limit.</p>
  */
 public final class Functions {
 
     private Functions() {
     }
 
-    public static Object invoke(String name, List<Object> args, Span span, String source) {
+    public static Object invoke(String name, List<Object> args, Span span, String source, Limits limits) {
+        try {
+            return invoke0(name, args, span, source, limits);
+        } catch (Numbers.NumberRangeException e) {
+            throw fail("E_NUMBER_RANGE", e.getMessage(), span, source);
+        }
+    }
+
+    private static Object invoke0(String name, List<Object> args, Span span, String source, Limits limits) {
         switch (name) {
             case "len": {
                 arity(name, args, 1, span, source);
@@ -35,25 +47,28 @@ public final class Functions {
             }
             case "abs": {
                 arity(name, args, 1, span, source);
-                return num(name, args.get(0), span, source).abs();
+                return Numbers.check(num(name, args.get(0), span, source).abs(), limits);
             }
             case "ceil": {
                 arity(name, args, 1, span, source);
-                return num(name, args.get(0), span, source).setScale(0, RoundingMode.CEILING);
+                return Numbers.check(num(name, args.get(0), span, source).setScale(0, RoundingMode.CEILING),
+                        limits);
             }
             case "floor": {
                 arity(name, args, 1, span, source);
-                return num(name, args.get(0), span, source).setScale(0, RoundingMode.FLOOR);
+                return Numbers.check(num(name, args.get(0), span, source).setScale(0, RoundingMode.FLOOR),
+                        limits);
             }
             case "round": {
                 arity(name, args, 1, span, source);
-                return num(name, args.get(0), span, source).setScale(0, RoundingMode.HALF_UP);
+                return Numbers.check(num(name, args.get(0), span, source).setScale(0, RoundingMode.HALF_UP),
+                        limits);
             }
             case "sum": {
                 List<BigDecimal> numbers = numbers(name, args, span, source);
                 BigDecimal total = BigDecimal.ZERO;
                 for (BigDecimal n : numbers) {
-                    total = total.add(n);
+                    total = Numbers.check(total.add(n), limits);
                 }
                 return total;
             }
@@ -64,9 +79,10 @@ public final class Functions {
                 }
                 BigDecimal total = BigDecimal.ZERO;
                 for (BigDecimal n : numbers) {
-                    total = total.add(n);
+                    total = Numbers.check(total.add(n), limits);
                 }
-                return total.divide(BigDecimal.valueOf(numbers.size()), 16, RoundingMode.HALF_UP)
+                // Same precision policy as `/`, so avg([1,2]) and (1+2)/2 agree in the tail digits.
+                return Numbers.check(total.divide(BigDecimal.valueOf(numbers.size()), Numbers.PRECISION), limits)
                         .stripTrailingZeros();
             }
             case "min":
@@ -164,7 +180,7 @@ public final class Functions {
                 }
                 if (value instanceof String s) {
                     try {
-                        return new BigDecimal(s.strip());
+                        return Numbers.check(new BigDecimal(s.strip()), limits);
                     } catch (NumberFormatException e) {
                         throw fail("E_ARGUMENT", "toNumber(): '" + s + "' is not a number", span, source);
                     }

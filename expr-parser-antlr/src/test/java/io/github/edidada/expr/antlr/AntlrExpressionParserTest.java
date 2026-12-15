@@ -84,6 +84,21 @@ class AntlrExpressionParserTest {
     }
 
     @Test
+    void conditionalIsRightAssociative() {
+        Node expected = new Node.Conditional(new Node.Identifier("a"), new Node.Identifier("b"),
+                new Node.Conditional(new Node.Identifier("c"), new Node.Identifier("d"),
+                        new Node.Identifier("e")));
+        assertEquals(expected, ast("a ? b : c ? d : e"));
+    }
+
+    @Test
+    void letIsAStatementNotAnOperand() {
+        assertEquals(new Node.Let("x", num("1"), new Node.Identifier("x")), ast("let x = 1; x"));
+        assertEquals(ExprException.Phase.PARSE,
+                assertThrows(ExprException.class, () -> ast("1 + let x = 1; x")).phase());
+    }
+
+    @Test
     void letBindsTheWholeRemainder() {
         Node expected = new Node.Let("x", num("1"),
                 new Node.Binary(Node.BinaryOp.ADD, new Node.Identifier("x"), num("1")));

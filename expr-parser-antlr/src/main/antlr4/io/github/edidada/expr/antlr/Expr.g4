@@ -1,4 +1,4 @@
-/*
+﻿/*
  * JEX (JSON EXpression) grammar.
  *
  * Precedence, highest first, is the order in which the alternatives of the
@@ -16,8 +16,16 @@
  *   logical and  &&
  *   logical or   ||
  *   coalesce     ??
- *   conditional  ? :
+ *   conditional  ? :   (right associative)
  *   let ... in ...
+ *
+ * `let` is listed here to keep the rule set flat. Routing it through a separate
+ * `expressionOrLet` helper (so that it could be excluded from operand positions at the
+ * grammar level) made `expression` reachable from itself through that helper, which
+ * degrades ANTLR's SLL prediction on every expression: parsing a 21-character formula
+ * went from 4.7 us to 42 us. The restriction is therefore enforced on the produced AST
+ * instead, see `AstGuard.checkLetPlacement`, which is both cheaper and easier to keep in
+ * sync with the hand-written parser.
  *
  * Tokens are declared keywords-first so that `is`, `in`, `let`, ... win over
  * IDENTIFIER on equal-length matches.
@@ -34,13 +42,13 @@ expression
     | expression (STAR | SLASH | PERCENT) expression                 # multiplicativeExpr
     | expression (PLUS | MINUS) expression                          # additiveExpr
     | expression (LT | LE | GT | GE) expression                      # relationalExpr
-    | expression (EQ | NE) expression                                # equalityExpr
+    | expression (EQ | NE) expression                               # equalityExpr
     | expression (MATCH | NOT_MATCH) expression                      # regexExpr
     | expression IN expression                                       # membershipExpr
     | expression AND_OP expression                                   # logicalAndExpr
     | expression OR_OP expression                                    # logicalOrExpr
     | expression COALESCE expression                                 # coalesceExpr
-    | expression QUESTION expression COLON expression                # conditionalExpr
+    | <assoc=right> expression QUESTION expression COLON expression  # conditionalExpr
     | LET ID ASSIGN expression SEMI expression                       # letExpr
     | primary                                                        # primaryExpression
     ;

@@ -1,8 +1,11 @@
 package io.github.edidada.expr.antlr;
 
+import io.github.edidada.expr.core.AstGuard;
 import io.github.edidada.expr.core.ExprException;
 import io.github.edidada.expr.core.ExpressionParser;
+import io.github.edidada.expr.core.Limits;
 import io.github.edidada.expr.core.Parsed;
+import io.github.edidada.expr.core.SourceGuard;
 import io.github.edidada.expr.core.Span;
 import io.github.edidada.expr.core.ast.Node;
 import org.antlr.v4.runtime.BaseErrorListener;
@@ -22,6 +25,11 @@ import java.util.List;
  * single collecting listener installed, so syntax errors surface as one structured
  * {@link ExprException} carrying line/column instead of a wall of {@code line 1:5 ...}
  * text on stderr.</p>
+ *
+ * <p>The budget is checked three times: the source is screened for size and bracket
+ * nesting before lexing (deep nesting is what turns into stack depth), the AST is
+ * bounded after the visitor ran, and a stray {@link StackOverflowError} is converted
+ * into a normal, located error rather than escaping to the caller.</p>
  */
 public final class AntlrExpressionParser implements ExpressionParser {
 
@@ -33,32 +41,39 @@ public final class AntlrExpressionParser implements ExpressionParser {
     }
 
     @Override
-    public Parsed parse(String source) {
+    public Parsed parse(String source, Limits limits) {
         if (source == null) {
             throw ExprException.parse("E_EMPTY", "expression must not be null", Span.NONE, null);
         }
-        CollectingErrorListener errors = new CollectingErrorListener(source);
+        try {
+            SourceGuard.check(source, limits);
+            CollectingErrorListener errors = new CollectingErrorListener(source);
 
-        ExprLexer lexer = new ExprLexer(CharStreams.fromString(source));
-        lexer.removeErrorListeners();
-        lexer.addErrorListener(errors);
+            ExprLexer lexer = new ExprLexer(CharStreams.fromString(source));
+            lexer.removeErrorListeners();
+            lexer.addErrorListener(errors);
 
-        CommonTokenStream tokens = new CommonTokenStream(lexer);
-        ExprParser parser = new ExprParser(tokens);
-        parser.removeErrorListeners();
-        parser.addErrorListener(errors);
+            CommonTokenStream tokens = new CommonTokenStream(lexer);
+            ExprParser parser = new ExprParser(tokens);
+            parser.removeErrorListeners();
+            parser.addErrorListener(errors);
 
-        ExprParser.ProgramContext tree = parser.program();
-        if (!errors.isEmpty()) {
-            throw errors.first();
+            ExprParser.ProgramContext tree = parser.program();
+            if (!errors.isEmpty()) {
+                throw errors.first();
+            }
+
+            AstBuilder builder = new AstBuilder(limits, source);
+            Node root = tree.accept(builder);
+            if (root == null) {
+                throw ExprException.parse("E_EMPTY", "empty expression", Span.NONE, source);
+            }
+            AstGuard.check(root, limits, source, builder.spans());
+            return new Parsed(root, source, name(), builder.spans());
+        } catch (StackOverflowError error) {
+            throw ExprException.parse("E_DEPTH", "expression is too deeply nested to parse",
+                    Span.NONE, source);
         }
-
-        AstBuilder builder = new AstBuilder();
-        Node root = tree.accept(builder);
-        if (root == null) {
-            throw ExprException.parse("E_EMPTY", "empty expression", Span.NONE, source);
-        }
-        return new Parsed(root, source, name(), builder.spans());
     }
 
     private static final class CollectingErrorListener extends BaseErrorListener {

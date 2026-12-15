@@ -11,6 +11,7 @@ import io.github.edidada.expr.recursive.RecursiveDescentExpressionParser;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -57,6 +58,9 @@ class ConformanceTest {
                 // conditional and let
                 "true ? 1 : 2", "false ? 1 : 2", "1 > 2 ? \"y\" : \"n\"",
                 "let x = 1; x + 1", "let x = 1; let y = 2; x + y", "let x = $.a; x",
+                // let is a statement form: fine at statement positions, rejected as an operand
+                "$[let i = 0; i]", "len(let xs = [1,2]; xs)", "{a: let v = 1; v}",
+                "[ let v = 1; v ]", "1 + let x = 1; x", "!let x = true; x",
                 // functions
                 "len($.items)", "sum($.nums)", "upper($.name)", "keys($)", "contains($.tags, \"x\")",
                 "{n: $.name, c: len($.items)}", "join($.tags, \"/\")", "type($.a)",
@@ -125,6 +129,38 @@ class ConformanceTest {
                     () -> "value mismatch for: " + source
                             + " -> antlr=" + Values.toJson(generated.value)
                             + ", recursive=" + Values.toJson(handwritten.value));
+        }
+    }
+
+    /**
+     * Diagnostics must not depend on which front-end is selected. Both parsers now record
+     * the span of the whole sub-expression, so the caret under {@code --ast} or in an
+     * error message is the same width either way.
+     */
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("corpus")
+    void frontEndsReportTheSameSpans(String source) {
+        Parsed generated;
+        Parsed handwritten;
+        try {
+            generated = antlr.parse(source);
+            handwritten = recursive.parse(source);
+        } catch (ExprException e) {
+            return; // covered by the accept/reject test above
+        }
+        assertSameSpans(generated.root(), handwritten.root(), generated, handwritten, source);
+    }
+
+    private static void assertSameSpans(Node generated, Node handwritten, Parsed generatedParsed,
+                                        Parsed handwrittenParsed, String source) {
+        assertEquals(generatedParsed.spanOf(generated), handwrittenParsed.spanOf(handwritten),
+                () -> "span mismatch on " + generated.getClass().getSimpleName() + " for: " + source);
+        List<Node> generatedChildren = Node.children(generated);
+        List<Node> handwrittenChildren = Node.children(handwritten);
+        assertEquals(generatedChildren.size(), handwrittenChildren.size());
+        for (int i = 0; i < generatedChildren.size(); i++) {
+            assertSameSpans(generatedChildren.get(i), handwrittenChildren.get(i),
+                    generatedParsed, handwrittenParsed, source);
         }
     }
 }

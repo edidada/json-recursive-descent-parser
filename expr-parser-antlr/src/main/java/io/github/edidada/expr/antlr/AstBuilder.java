@@ -1,6 +1,9 @@
 package io.github.edidada.expr.antlr;
 
+import io.github.edidada.expr.core.ExprException;
+import io.github.edidada.expr.core.Limits;
 import io.github.edidada.expr.core.Literals;
+import io.github.edidada.expr.core.Numbers;
 import io.github.edidada.expr.core.Span;
 import io.github.edidada.expr.core.ast.Node;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -17,10 +20,21 @@ import java.util.Map;
  * <p>Keeping this layer separate is what makes the two front-ends interchangeable: the
  * generated {@code ExprParser} is an implementation detail that leaks no further than
  * this class, and every consumer (evaluator, CLI, tests) sees only {@link Node}.</p>
+ *
+ * <p>Spans cover the whole sub-expression (first token to last token), which is the same
+ * convention the hand-written parser uses, so a diagnostic does not change width when
+ * the front-end is switched.</p>
  */
 public final class AstBuilder extends ExprBaseVisitor<Node> {
 
     private final Map<Node, Span> spans = new IdentityHashMap<>();
+    private final Limits limits;
+    private final String source;
+
+    public AstBuilder(Limits limits, String source) {
+        this.limits = limits;
+        this.source = source;
+    }
 
     public Map<Node, Span> spans() {
         return spans;
@@ -184,7 +198,11 @@ public final class AstBuilder extends ExprBaseVisitor<Node> {
         if (ctx.STRING() != null) {
             value = Literals.string(ctx.STRING().getText());
         } else if (ctx.NUMBER() != null) {
-            value = Literals.number(ctx.NUMBER().getText());
+            try {
+                value = Numbers.literal(ctx.NUMBER().getText(), limits);
+            } catch (Numbers.NumberRangeException e) {
+                throw ExprException.parse("E_NUMBER_RANGE", e.getMessage(), span(ctx), source);
+            }
         } else if (ctx.TRUE() != null) {
             value = Boolean.TRUE;
         } else if (ctx.FALSE() != null) {

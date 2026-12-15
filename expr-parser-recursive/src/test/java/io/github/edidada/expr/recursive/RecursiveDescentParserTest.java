@@ -53,6 +53,21 @@ class RecursiveDescentParserTest {
     }
 
     @Test
+    void conditionalIsRightAssociative() {
+        Node expected = new Node.Conditional(new Node.Identifier("a"), new Node.Identifier("b"),
+                new Node.Conditional(new Node.Identifier("c"), new Node.Identifier("d"),
+                        new Node.Identifier("e")));
+        assertEquals(expected, ast("a ? b : c ? d : e"));
+    }
+
+    @Test
+    void letIsAStatementNotAnOperand() {
+        assertEquals(ExprException.Phase.PARSE,
+                assertThrows(ExprException.class, () -> ast("1 + let x = 1; x")).phase());
+        assertEquals(new Node.Let("x", num("1"), new Node.Identifier("x")), ast("let x = 1; x"));
+    }
+
+    @Test
     void parsesNullCheck() {
         assertEquals(new Node.NullCheck(new Node.Field(new Node.RootRef(), "a"), true), ast("$.a is not null"));
     }

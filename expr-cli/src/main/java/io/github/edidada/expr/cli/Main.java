@@ -2,14 +2,16 @@ package io.github.edidada.expr.cli;
 
 import io.github.edidada.expr.antlr.AntlrExpressionParser;
 import io.github.edidada.expr.core.AstPrinter;
-import io.github.edidada.expr.core.Evaluator;
 import io.github.edidada.expr.core.ExprException;
 import io.github.edidada.expr.core.ExpressionParser;
-import io.github.edidada.expr.core.Parsed;
+import io.github.edidada.expr.core.Limits;
+import io.github.edidada.expr.core.Program;
+import io.github.edidada.expr.core.Span;
 import io.github.edidada.expr.core.Values;
 import io.github.edidada.expr.recursive.RecursiveDescentExpressionParser;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -123,13 +125,13 @@ public final class Main {
             }
 
             if (expressionFile != null) {
-                expression = Files.readString(Path.of(expressionFile), StandardCharsets.UTF_8);
+                expression = readFile(Path.of(expressionFile), Limits.EXPRESSION);
             }
             if (documentFile != null) {
-                document = Files.readString(Path.of(documentFile), StandardCharsets.UTF_8);
+                document = readFile(Path.of(documentFile), Limits.DOCUMENT);
             }
             if (expression == null) {
-                expression = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+                expression = read(System.in, Limits.EXPRESSION);
             }
             if (expression.isBlank()) {
                 return usageError(err, "no expression given");
@@ -137,16 +139,17 @@ public final class Main {
 
             Object root = null;
             if (document != null && !document.isBlank()) {
-                root = Evaluator.evaluate(parser.parse(document), null);
+                // A document is data, not a rule: same front-end, much larger budget.
+                root = Program.compile(parser, document, Limits.DOCUMENT).evaluate(null);
             }
 
-            Parsed parsed = parser.parse(expression);
+            Program program = Program.compile(parser, expression, Limits.EXPRESSION);
             if (printAst) {
-                out.print(AstPrinter.print(parsed.root()));
+                out.print(AstPrinter.print(program.ast()));
                 return 0;
             }
 
-            Object result = Evaluator.evaluate(parsed, root);
+            Object result = program.evaluate(root);
             out.println(pretty ? Values.toPrettyJson(result) : Values.toJson(result));
             return 0;
         } catch (ExprException e) {
@@ -159,6 +162,26 @@ public final class Main {
             err.println("E_INTERNAL: " + e);
             return 3;
         }
+    }
+
+    private static String readFile(Path path, Limits limits) throws IOException {
+        try (InputStream in = Files.newInputStream(path)) {
+            return read(in, limits);
+        }
+    }
+
+    /**
+     * Reads at most {@code limits.maxSourceLength()} bytes. The CLI used to call
+     * {@code readAllBytes()} and {@code readString()}, which accept whatever the caller
+     * (or a pipe) sends; the limit is part of the same budget as the parse itself.
+     */
+    private static String read(InputStream in, Limits limits) throws IOException {
+        byte[] data = in.readNBytes(limits.maxSourceLength() + 1);
+        if (data.length > limits.maxSourceLength()) {
+            throw ExprException.parse("E_LIMIT", "input is larger than "
+                    + limits.maxSourceLength() + " bytes", Span.NONE, null);
+        }
+        return new String(data, StandardCharsets.UTF_8);
     }
 
     private static int usageError(PrintStream err, String message) {

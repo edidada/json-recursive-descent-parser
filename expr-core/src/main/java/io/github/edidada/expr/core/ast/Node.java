@@ -86,4 +86,49 @@ public sealed interface Node {
     /** {@code let x = e in body} */
     record Let(String name, Node binding, Node body) implements Node {
     }
+
+    /**
+     * Direct children in source order. One definition of the tree shape, so printers,
+     * guards and tests cannot drift from each other.
+     */
+    static List<Node> children(Node node) {
+        if (node instanceof Unary unary) {
+            return List.of(unary.operand());
+        }
+        if (node instanceof Binary binary) {
+            return List.of(binary.left(), binary.right());
+        }
+        if (node instanceof Conditional conditional) {
+            return List.of(conditional.condition(), conditional.whenTrue(), conditional.whenFalse());
+        }
+        if (node instanceof Coalesce coalesce) {
+            return List.of(coalesce.left(), coalesce.right());
+        }
+        if (node instanceof NullCheck check) {
+            return List.of(check.operand());
+        }
+        if (node instanceof Call call) {
+            return call.arguments();
+        }
+        if (node instanceof Field field) {
+            return List.of(field.target());
+        }
+        if (node instanceof Index index) {
+            return List.of(index.target(), index.index());
+        }
+        if (node instanceof ArrayLiteral array) {
+            return array.elements();
+        }
+        if (node instanceof ObjectLiteral object) {
+            List<Node> values = new java.util.ArrayList<>(object.entries().size());
+            for (ObjectEntry entry : object.entries()) {
+                values.add(entry.value());
+            }
+            return values;
+        }
+        if (node instanceof Let let) {
+            return List.of(let.binding(), let.body());
+        }
+        return List.of();
+    }
 }

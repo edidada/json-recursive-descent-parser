@@ -2,6 +2,7 @@ package io.github.edidada.expr.core;
 
 import io.github.edidada.expr.core.ast.Node;
 
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
@@ -10,6 +11,13 @@ import java.util.Map;
  *
  * <p>Positions are keyed by identity because two structurally identical nodes are
  * different occurrences in the source and must be reported at different columns.</p>
+ *
+ * <p><b>Immutable by construction.</b> The constructor takes a private copy and the
+ * accessor hands out an unmodifiable view, so a {@code Parsed} can be cached, shared
+ * between threads and evaluated concurrently — which is the whole point of separating
+ * "compile the rule once" from "run it per record". An earlier version exposed the
+ * backing map and a public {@code putSpan}, which quietly made the object mutable and
+ * the caching story wrong.</p>
  */
 public final class Parsed {
 
@@ -19,14 +27,16 @@ public final class Parsed {
     private final String parserName;
 
     public Parsed(Node root, String source, String parserName) {
-        this(root, source, parserName, new IdentityHashMap<>());
+        this(root, source, parserName, Map.of());
     }
 
     public Parsed(Node root, String source, String parserName, Map<Node, Span> spans) {
         this.root = root;
-        this.source = source;
+        this.source = source == null ? "" : source;
         this.parserName = parserName;
-        this.spans = new IdentityHashMap<>(spans);
+        this.spans = spans.isEmpty()
+                ? Map.of()
+                : Collections.unmodifiableMap(new IdentityHashMap<>(spans));
     }
 
     public Node root() {
@@ -45,12 +55,7 @@ public final class Parsed {
         return spans.getOrDefault(node, Span.NONE);
     }
 
-    public void putSpan(Node node, Span span) {
-        if (node != null && span != null) {
-            spans.put(node, span);
-        }
-    }
-
+    /** Read-only; identity-keyed. */
     public Map<Node, Span> spans() {
         return spans;
     }

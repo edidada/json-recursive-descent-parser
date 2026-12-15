@@ -53,49 +53,8 @@ public final class AstPrinter {
         }
         sb.append('\n');
 
-        for (Node child : children(node)) {
+        for (Node child : Node.children(node)) {
             write(child, sb, depth + 1);
         }
-    }
-
-    private static java.util.List<Node> children(Node node) {
-        if (node instanceof Node.Unary unary) {
-            return java.util.List.of(unary.operand());
-        }
-        if (node instanceof Node.Binary binary) {
-            return java.util.List.of(binary.left(), binary.right());
-        }
-        if (node instanceof Node.Conditional conditional) {
-            return java.util.List.of(conditional.condition(), conditional.whenTrue(), conditional.whenFalse());
-        }
-        if (node instanceof Node.Coalesce coalesce) {
-            return java.util.List.of(coalesce.left(), coalesce.right());
-        }
-        if (node instanceof Node.NullCheck check) {
-            return java.util.List.of(check.operand());
-        }
-        if (node instanceof Node.Call call) {
-            return call.arguments();
-        }
-        if (node instanceof Node.Field field) {
-            return java.util.List.of(field.target());
-        }
-        if (node instanceof Node.Index index) {
-            return java.util.List.of(index.target(), index.index());
-        }
-        if (node instanceof Node.ArrayLiteral array) {
-            return array.elements();
-        }
-        if (node instanceof Node.ObjectLiteral object) {
-            java.util.List<Node> values = new java.util.ArrayList<>();
-            for (Node.ObjectEntry entry : object.entries()) {
-                values.add(entry.value());
-            }
-            return values;
-        }
-        if (node instanceof Node.Let let) {
-            return java.util.List.of(let.binding(), let.body());
-        }
-        return java.util.List.of();
     }
 }

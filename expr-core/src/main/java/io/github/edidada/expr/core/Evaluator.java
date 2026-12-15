@@ -3,13 +3,12 @@ package io.github.edidada.expr.core;
 import io.github.edidada.expr.core.ast.Node;
 
 import java.math.BigDecimal;
-import java.math.MathContext;
-import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Tree-walking evaluator with strict typing and short-circuit logic.
@@ -22,29 +21,53 @@ import java.util.regex.PatternSyntaxException;
  *   <li>Navigating through {@code null} yields {@code null}; navigating through the
  *       wrong container type is an error, so typos surface instead of silently
  *       producing null.</li>
- *   <li>{@code a / b} uses DECIMAL128 and rejects division by zero.</li>
+ *   <li>All arithmetic goes through {@link Numbers}: one precision policy plus a
+ *       magnitude guard, so {@code 1e999999999} fails at the literal instead of in
+ *       {@code toPlainString()}.</li>
+ *   <li>Every call is bounded by {@link Limits}: AST recursion depth, evaluation steps,
+ *       regex character reads. The evaluator instance itself is per-call, so
+ *       {@link #evaluate} is safe to run concurrently on a shared {@link Parsed}.</li>
  * </ul>
  */
 public final class Evaluator {
 
+    private static final Object NOT_FOUND = new Object();
+
     private final Parsed parsed;
     private final Object document;
+    private final Limits limits;
+    private int steps;
 
-    private Evaluator(Parsed parsed, Object document) {
+    private Evaluator(Parsed parsed, Object document, Limits limits) {
         this.parsed = parsed;
         this.document = document;
+        this.limits = limits;
     }
 
     public static Object evaluate(Parsed parsed, Object document) {
-        return evaluate(parsed, document, Map.of());
+        return evaluate(parsed, document, Map.of(), Limits.EXPRESSION);
     }
 
     public static Object evaluate(Parsed parsed, Object document, Map<String, Object> variables) {
-        Evaluator evaluator = new Evaluator(parsed, document);
-        return evaluator.eval(parsed.root(), variables);
+        return evaluate(parsed, document, variables, Limits.EXPRESSION);
     }
 
-    private Object eval(Node node, Map<String, Object> env) {
+    public static Object evaluate(Parsed parsed, Object document, Map<String, Object> variables, Limits limits) {
+        Evaluator evaluator = new Evaluator(parsed, document, limits);
+        try {
+            return evaluator.eval(parsed.root(), Env.of(variables));
+        } catch (StackOverflowError error) {
+            // The AST depth check already rejects anything sane; this is the belt-and-braces
+            // path for values (deepEquals/toJson) that grow deeper than the tree.
+            throw ExprException.eval("E_DEPTH", "expression is too deeply nested to evaluate",
+                    Span.NONE, parsed.source());
+        }
+    }
+
+    private Object eval(Node node, Env env) {
+        if (++steps > limits.maxEvalSteps()) {
+            throw error("E_LIMIT", "evaluation exceeded " + limits.maxEvalSteps() + " steps", node);
+        }
         if (node instanceof Node.Literal literal) {
             return literal.value();
         }
@@ -52,8 +75,9 @@ public final class Evaluator {
             return document;
         }
         if (node instanceof Node.Identifier identifier) {
-            if (env.containsKey(identifier.name())) {
-                return env.get(identifier.name());
+            Object value = env.lookup(identifier.name());
+            if (value != NOT_FOUND) {
+                return value;
             }
             throw error("E_UNKNOWN_VARIABLE",
                     "unknown variable '" + identifier.name() + "'" + knownVariables(env), node);
@@ -81,7 +105,7 @@ public final class Evaluator {
             for (Node argument : call.arguments()) {
                 args.add(eval(argument, env));
             }
-            return Functions.invoke(call.name(), args, parsed.spanOf(call), parsed.source());
+            return Functions.invoke(call.name(), args, parsed.spanOf(call), parsed.source(), limits);
         }
         if (node instanceof Node.Field field) {
             return readField(field, env);
@@ -105,22 +129,20 @@ public final class Evaluator {
         }
         if (node instanceof Node.Let let) {
             Object binding = eval(let.binding(), env);
-            Map<String, Object> scope = new java.util.LinkedHashMap<>(env);
-            scope.put(let.name(), binding);
-            return eval(let.body(), scope);
+            return eval(let.body(), env.bind(let.name(), binding));
         }
         throw error("E_INTERNAL", "unsupported node " + node.getClass().getSimpleName(), node);
     }
 
-    private Object evalUnary(Node.Unary unary, Map<String, Object> env) {
+    private Object evalUnary(Node.Unary unary, Env env) {
         Object value = eval(unary.operand(), env);
         return switch (unary.op()) {
             case NOT -> !bool(value, unary.operand());
-            case NEG -> number(value, unary.operand()).negate();
+            case NEG -> arithmetic(unary, () -> Numbers.negate(number(value, unary.operand()), limits));
         };
     }
 
-    private Object evalBinary(Node.Binary binary, Map<String, Object> env) {
+    private Object evalBinary(Node.Binary binary, Env env) {
         Node leftNode = binary.left();
         Node rightNode = binary.right();
         switch (binary.op()) {
@@ -151,7 +173,7 @@ public final class Evaluator {
         switch (binary.op()) {
             case ADD: {
                 if (Values.isNumber(left) && Values.isNumber(right)) {
-                    return Values.number(left).add(Values.number(right));
+                    return arithmetic(binary, () -> Numbers.add(Values.number(left), Values.number(right), limits));
                 }
                 if (left instanceof String || right instanceof String) {
                     return asText(left) + asText(right);
@@ -160,22 +182,24 @@ public final class Evaluator {
                         + Values.typeName(right), binary);
             }
             case SUB:
-                return number(left, leftNode).subtract(number(right, rightNode));
+                return arithmetic(binary, () -> Numbers.subtract(number(left, leftNode),
+                        number(right, rightNode), limits));
             case MUL:
-                return number(left, leftNode).multiply(number(right, rightNode));
+                return arithmetic(binary, () -> Numbers.multiply(number(left, leftNode),
+                        number(right, rightNode), limits));
             case DIV: {
                 BigDecimal divisor = number(right, rightNode);
                 if (divisor.signum() == 0) {
                     throw error("E_DIVIDE_BY_ZERO", "division by zero", binary);
                 }
-                return number(left, leftNode).divide(divisor, MathContext.DECIMAL128);
+                return arithmetic(binary, () -> Numbers.divide(number(left, leftNode), divisor, limits));
             }
             case MOD: {
                 BigDecimal divisor = number(right, rightNode);
                 if (divisor.signum() == 0) {
                     throw error("E_DIVIDE_BY_ZERO", "modulo by zero", binary);
                 }
-                return number(left, leftNode).remainder(divisor);
+                return arithmetic(binary, () -> Numbers.remainder(number(left, leftNode), divisor, limits));
             }
             case LT:
                 return compare(left, right, binary) < 0;
@@ -186,9 +210,9 @@ public final class Evaluator {
             case GE:
                 return compare(left, right, binary) >= 0;
             case MATCH:
-                return pattern(right, binary).matcher(text(left, leftNode)).find();
+                return matches(right, left, binary);
             case NOT_MATCH:
-                return !pattern(right, binary).matcher(text(left, leftNode)).find();
+                return !matches(right, left, binary);
             case IN:
                 return contains(right, left, binary);
             default:
@@ -196,7 +220,16 @@ public final class Evaluator {
         }
     }
 
-    private Object readField(Node.Field field, Map<String, Object> env) {
+    /** Runs one arithmetic step and converts the magnitude guard into a located error. */
+    private Object arithmetic(Node where, java.util.function.Supplier<BigDecimal> operation) {
+        try {
+            return operation.get();
+        } catch (Numbers.NumberRangeException e) {
+            throw error("E_NUMBER_RANGE", e.getMessage(), where);
+        }
+    }
+
+    private Object readField(Node.Field field, Env env) {
         Object target = eval(field.target(), env);
         if (target == null) {
             return null;
@@ -208,7 +241,7 @@ public final class Evaluator {
                 + Values.typeName(target), field);
     }
 
-    private Object readIndex(Node.Index index, Map<String, Object> env) {
+    private Object readIndex(Node.Index index, Env env) {
         Object target = eval(index.target(), env);
         Object key = eval(index.index(), env);
         if (target == null) {
@@ -256,13 +289,11 @@ public final class Evaluator {
         }
     }
 
-    private Pattern pattern(Object regex, Node where) {
+    /** {@code left =~ right}: the pattern is the right operand, the subject the left one. */
+    private boolean matches(Object regex, Object subject, Node where) {
         String source = text(regex, where);
-        try {
-            return Pattern.compile(source);
-        } catch (PatternSyntaxException e) {
-            throw error("E_REGEX", "invalid regular expression: " + e.getDescription(), where);
-        }
+        Pattern pattern = Patterns.compile(source, limits, parsed.spanOf(where), parsed.source());
+        return Patterns.find(pattern, text(subject, where), limits, parsed.spanOf(where), parsed.source());
     }
 
     private int compare(Object left, Object right, Node where) {
@@ -308,11 +339,56 @@ public final class Evaluator {
         return Values.toJson(value);
     }
 
-    private String knownVariables(Map<String, Object> env) {
-        return env.isEmpty() ? " (no variables are in scope)" : " (in scope: " + env.keySet() + ")";
+    private String knownVariables(Env env) {
+        Set<String> names = new LinkedHashSet<>();
+        for (Env current = env; current != null && current.name != null; current = current.parent) {
+            names.add(current.name);
+        }
+        return names.isEmpty() ? " (no variables are in scope)" : " (in scope: " + names + ")";
     }
 
     private ExprException error(String code, String message, Node where) {
         return ExprException.eval(code, message, parsed.spanOf(where), parsed.source());
+    }
+
+    /**
+     * Immutable binding chain. {@code let} used to copy the whole {@link java.util.LinkedHashMap}
+     * per binding, which made nested lets quadratic; a cons cell is O(1) to extend and O(depth)
+     * to search, and the search only happens on a variable reference.
+     */
+    private static final class Env {
+
+        private static final Env EMPTY = new Env(null, null, null);
+
+        private final Env parent;
+        private final String name;
+        private final Object value;
+
+        private Env(Env parent, String name, Object value) {
+            this.parent = parent;
+            this.name = name;
+            this.value = value;
+        }
+
+        private static Env of(Map<String, Object> variables) {
+            Env env = EMPTY;
+            for (Map.Entry<String, Object> entry : variables.entrySet()) {
+                env = env.bind(entry.getKey(), entry.getValue());
+            }
+            return env;
+        }
+
+        private Env bind(String name, Object value) {
+            return new Env(this, name, value);
+        }
+
+        private Object lookup(String name) {
+            for (Env current = this; current != null; current = current.parent) {
+                if (name.equals(current.name)) {
+                    return current.value;
+                }
+            }
+            return NOT_FOUND;
+        }
     }
 }
