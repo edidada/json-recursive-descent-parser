@@ -12,10 +12,11 @@
 | `expr-core` | AST（sealed interface + record）、值模型、求值器、内置函数库、错误模型、解析器 SPI |
 | `expr-parser-antlr` | `Expr.g4` 语法文件，`antlr4-maven-plugin` 在构建期生成词法/语法分析器，`AstBuilder` 把解析树映射为 AST |
 | `expr-parser-recursive` | 原手写词法器与递归下降解析器，仅用于差分测试，不进入运行时依赖 |
+| `expr-document` | 按文件后缀加载 JSON / XML / TOML / YAML 文档，统一转换为 JEX 值模型 |
 | `expr-cli` | 命令行入口（shade 打成可执行 jar）、差分测试与端到端测试 |
 | `expr-benchmark` | OpenJDK JMH 基准：解析、求值、完整链路三层分别测量 |
 
-依赖方向严格单向：`expr-core` 不依赖任何解析器，两个前端只依赖 `expr-core`，CLI 与基准模块依赖全部。
+依赖方向严格单向：`expr-core` 不依赖任何解析器，两个前端只依赖 `expr-core`，`expr-document` 依赖 `expr-core` 与 `expr-parser-antlr`，CLI 与基准模块依赖全部。
 
 ## 快速开始
 
@@ -40,11 +41,71 @@ java -jar expr-cli/target/expr-cli-1.0.0.jar \
 | `-p, --parser <antlr\|recursive>` | 选择前端，默认 `antlr` |
 | `-e, --expr <text>` | 表达式 |
 | `-f, --expr-file <path>` | 从文件读取表达式 |
-| `-d, --doc <json>` | 绑定到 `$` 的文档 |
-| `-D, --doc-file <path>` | 从文件读取文档 |
+| `-d, --doc <json>` | 内联 JSON/JEX 文档，绑定到 `$` |
+| `-D, --doc-file <path>` | 从文件读取文档，按后缀选择解析器（`.xml` `.toml` `.yml` `.yaml`，其余走 JSON/JEX） |
 | `--ast` | 打印 AST 而非结果 |
 | `--pretty` | 美化输出 |
 | `-h, --help` | 帮助 |
+
+## 文档格式（按文件后缀）
+
+`-D/--doc-file` 根据文件后缀选择解析器，不额外提供格式参数：
+
+| 后缀 | 解析器 | 说明 |
+| --- | --- | --- |
+| `.xml` | JDK StAX（禁用 DTD 与外部实体） | 元素 / 属性 / 文本映射为对象与字符串 |
+| `.toml` | tomlj 2.2.0（内置重定位的 ANTLR 运行时） | 表、数组、内联表、日期时间 |
+| `.yml` / `.yaml` | SnakeYAML 2.3（`SafeConstructor`） | 映射、序列、锚点别名、多文档 |
+| `.json` 及其他后缀 | JEX/ANTLR JSON 前端 | 保持兼容：`.txt` 与无后缀文件仍按 JSON/JEX 解析 |
+
+所有文件按 UTF-8 读取（非法字节序列报 `E_DOC_PARSE`，自动去掉开头的 BOM），读取字节数和解析结果都受 `Limits.DOCUMENT` 约束。
+
+```bash
+# XML：根元素包在自己的标签名下，属性用 @name，重复兄弟节点合并为数组
+java -jar expr-cli/target/expr-cli-1.0.0.jar \
+  -e '[$.order["@id"], $.order.lines.line[0].sku]' -D order.xml
+
+# TOML：数字为 BigDecimal，日期时间转为 ISO-8601 字符串
+java -jar expr-cli/target/expr-cli-1.0.0.jar \
+  -e '$.server.port * 2' -D config.toml
+
+# YAML：锚点与别名会展开为普通值
+java -jar expr-cli/target/expr-cli-1.0.0.jar \
+  -e '$.service.name' -D config.yml
+```
+
+**XML 映射规则**
+
+```xml
+<order id="100" xmlns="urn:erp">
+  <customer>ACME</customer>
+  <lines>
+    <line><sku>A</sku><qty>2</qty></line>
+    <line><sku>B</sku><qty>1</qty></line>
+  </lines>
+  <memo>rush</memo>
+</order>
+```
+
+```json
+{"order":{"@id":"100","customer":"ACME","lines":{"line":[{"sku":"A","qty":"2"},{"sku":"B","qty":"1"}]},"memo":"rush"}}
+```
+
+- 根元素包在自身标签名对应的对象里；元素名用 local name（忽略命名空间前缀），属性名保留前缀，键为 `@name`。
+- 同名兄弟元素自动合并为数组；只有文本的元素映射为字符串；空元素为 `""`。
+- 同时存在属性或子元素与文本时，文本放在 `#text`；纯空白文本忽略。
+- XML 没有类型信息，所有标量保持字符串，数值查询用 `toNumber(...)` 转换。
+- `DOCTYPE` 与实体引用被拒绝（`E_DOC_PARSE`），不会解析外部文件。
+
+**TOML / YAML 映射规则**
+
+- 表/映射转为对象，数组/序列转为数组；整数、浮点数统一为 `BigDecimal`，`inf` / `nan` 被拒绝。
+- TOML 的日期、时间、日期时间转为 ISO-8601 字符串；YAML 的 timestamp 转为 UTC ISO-8601 字符串，`!!binary` 转为 Base64 字符串。
+- YAML 使用 `SafeConstructor`，不会实例化任意 Java 类型；重复键报错；多文档输入（`---` 分隔）合并为数组，单文档直接返回该值，空文档返回 `null`。
+- YAML 允许锚点别名（最多 50 个集合别名），展开后仍是普通值；递归别名与循环结构被拒绝。
+- YAML 的非字符串标量键（数字、布尔、`null`）转为字符串键，复杂键（数组/对象）报 `E_DOC_TYPE`。
+
+新增错误码：`E_DOC_PARSE`（文档语法错误或非法 UTF-8）、`E_DOC_TYPE`（不支持的值类型或键类型）；长度、嵌套深度、节点数超限仍为 `E_LIMIT`，数字有效位/标度超限为 `E_NUMBER_RANGE`。
 
 ## 表达式语言
 
@@ -99,6 +160,8 @@ JEX 的典型输入是"别人给的"：请求参数里的表达式、租户上�
 | `E_LIMIT` | 源码过长、嵌套过深、AST 过大或过深、求值步数用尽、正则过长 |
 | `E_REGEX_BUDGET` | 单次正则匹配读取字符数超预算（灾难性回溯） |
 | `E_NUMBER_RANGE` | 数字有效位或标度超预算（`1e999999999`、`1e-300 * 1e-300`） |
+| `E_DOC_PARSE` | XML/TOML/YAML 语法错误、非法 UTF-8、YAML 重复键或不安全标签 |
+| `E_DOC_TYPE` | 文档中含无法映射到 JEX 值模型的类型或键 |
 | `E_DEPTH` | 兜底的栈深度保护：`StackOverflowError` 被转换成正常错误 |
 
 三层防线，各自拦不同的东西：
@@ -236,14 +299,15 @@ java -jar expr-benchmark/target/benchmarks.jar -l                 # 只列出用
 
 ## 测试策略
 
-`mvn verify` 共 372 个测试：
+`mvn verify` 共 404 个测试：
 
 | 模块 | 数量 | 内容 |
 | --- | --- | --- |
 | `expr-core` | 20 | 值模型、结构相等、JSON 输出、字面量转义、span 表不可变、源码守卫 |
 | `expr-parser-antlr` | 19 | 优先级、结合性、AST 形状、错误位置、`let` 位置约束 |
 | `expr-parser-recursive` | 15 | 同上，针对手写实现 |
-| `expr-cli` | 318 | 求值语义、CLI 行为、88 条语料 × 3 的差分测试、生成式与变异模糊测试、安全边界 |
+| `expr-document` | 28 | XML/TOML/YAML 映射、后缀分发、安全限制（XXE、递归别名、重复键）、预算 |
+| `expr-cli` | 322 | 求值语义、CLI 行为（含三种文档后缀）、88 条语料 × 3 的差分测试、生成式与变异模糊测试、安全边界 |
 
 差分测试（`ConformanceTest`）是这次替换的验收标准：对同一批语料，两个前端必须构建出相等的 AST；语料能求值时，两边结果必须结构相等；语料非法时，两边必须同时拒绝，求值错误的错误码必须一致；两个前端对同一个节点报告的位置也必须相同（否则诊断的 caret 宽度会随 `-p` 变化）。这样语法重构才有安全网。
 
@@ -258,9 +322,9 @@ java -jar expr-benchmark/target/benchmarks.jar -l                 # 只列出用
 `.github/workflows/ci.yml`：
 
 - `push` / `pull_request` / 手动触发。
-- JDK 17 与 21 矩阵，`mvn -B -ntp verify`（含 ANTLR 代码生成、编译、全部测试）。
-- 上传 surefire 报告。
-- 独立 `package` job 打 shaded jar，并用一条真实表达式做冒烟测试，产物上传为 artifact。
+- JDK 17、21、25 矩阵，`mvn -B -ntp verify`（含 ANTLR 代码生成、编译、全部测试），JDK 21 顺带生成覆盖率报告。
+- 上传 surefire 报告与 jacoco 报告。
+- 独立 `package` job 打 shaded jar，冒烟运行表达式、输入预算与 XML/TOML/YAML 文件查询，产物上传为 artifact。
 - 独立 `benchmark` job：`-l` 校验 7 个基准方法都已注册（参数展开后共 26 个用例），再以短模式跑一遍 JMH，结果 JSON 与 `benchmarks.jar` 上传为 artifact。**CI 上的数字只证明基准能跑通，不作为性能结论**——共享 runner 的噪声比被测差异还大，要结论就在固定机器上跑上面那条命令。
 
 ## 目录
@@ -274,11 +338,17 @@ expr-parser-antlr/
 expr-parser-recursive/
   src/main/java/.../Lexer.java
   src/main/java/.../RecursiveDescentExpressionParser.java
+expr-document/
+  src/main/java/.../Documents.java         按后缀分发与限额读取
+  src/main/java/.../XmlReader.java         StAX XML 映射（禁用 DTD）
+  src/main/java/.../TomlDocuments.java     tomlj 映射
+  src/main/java/.../YamlDocuments.java     SnakeYAML SafeConstructor 映射
 expr-cli/
   src/main/java/.../Main.java
   src/test/java/.../ConformanceTest.java
   src/test/java/.../FuzzDifferentialTest.java
   src/test/java/.../SafetyTest.java
+  src/test/java/.../DocumentCliTest.java
 expr-benchmark/
   src/main/java/.../Workloads.java          共用语料：4 种表达式 + 3 档文档
   src/main/java/.../ParseBenchmark.java     第 1 层

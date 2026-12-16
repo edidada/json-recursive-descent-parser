@@ -8,6 +8,7 @@ import io.github.edidada.expr.core.Limits;
 import io.github.edidada.expr.core.Program;
 import io.github.edidada.expr.core.Span;
 import io.github.edidada.expr.core.Values;
+import io.github.edidada.expr.document.Documents;
 import io.github.edidada.expr.recursive.RecursiveDescentExpressionParser;
 
 import java.io.IOException;
@@ -20,9 +21,9 @@ import java.nio.file.Path;
 /**
  * Command line entry point.
  *
- * <p>The document and the expression go through the same front-end: JEX is a superset of
- * JSON, so {@code --doc} accepts any literal the expression language accepts and the
- * CLI needs no separate JSON reader.</p>
+ * <p>The inline document and the expression go through the same front-end: JEX is a
+ * superset of JSON. {@code --doc-file} chooses a document reader by file suffix:
+ * {@code .xml}, {@code .toml}, {@code .yml}/{@code .yaml}, and JSON for everything else.</p>
  */
 public final class Main {
 
@@ -31,23 +32,24 @@ public final class Main {
 
             Usage:
               jex -e '<expression>' [-d '<json>'] [options]
-              jex -f <expression-file> [-D <json-file>] [options]
+              jex -f <expression-file> [-D <document-file>] [options]
               echo '<expression>' | jex [options]
 
             Options:
               -p, --parser <name>     antlr (default) or recursive
               -e, --expr <text>       expression to evaluate
               -f, --expr-file <path>  read the expression from a file (UTF-8)
-              -d, --doc <json>        document bound to '$'
-              -D, --doc-file <path>   read the document from a file (UTF-8)
+              -d, --doc <json>        inline JSON/JEX document bound to '$'
+              -D, --doc-file <path>   read document from a file (UTF-8); .xml .toml .yml .yaml or JSON
                   --ast               print the AST instead of the result
                   --pretty            pretty-print the result
               -h, --help              show this help
 
             Examples:
               jex -e '$.orders[0].amount * 1.13' -d '{"orders":[{"amount":100}]}'
-              jex -e 'let big = $.amount > 500; {id: $.id, big: big}' -d '{"id":7,"amount":900}'
-              jex -e '[$.name, len($.tags)]' -p recursive -d '{"name":"x","tags":[1,2]}'
+              jex -e '$.order.lines.line[0].sku' -D order.xml
+              jex -e '$.server.port' -D config.toml
+              jex -e '$.service.name' -D config.yml
             """;
 
     private Main() {
@@ -127,9 +129,6 @@ public final class Main {
             if (expressionFile != null) {
                 expression = readFile(Path.of(expressionFile), Limits.EXPRESSION);
             }
-            if (documentFile != null) {
-                document = readFile(Path.of(documentFile), Limits.DOCUMENT);
-            }
             if (expression == null) {
                 expression = read(System.in, Limits.EXPRESSION);
             }
@@ -138,7 +137,9 @@ public final class Main {
             }
 
             Object root = null;
-            if (document != null && !document.isBlank()) {
+            if (documentFile != null) {
+                root = Documents.load(Path.of(documentFile), Limits.DOCUMENT);
+            } else if (document != null && !document.isBlank()) {
                 // A document is data, not a rule: same front-end, much larger budget.
                 root = Program.compile(parser, document, Limits.DOCUMENT).evaluate(null);
             }
